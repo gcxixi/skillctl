@@ -22,14 +22,18 @@ func newListCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List installed local skills or available remote skills",
+		Short:   "List installed local skills or remote index.yaml catalog",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if remote {
 				svc, _, err := rootOpts.initSyncService(cmd.Context())
 				if err != nil {
 					return err
 				}
-				return printRemoteSkills(cmd, svc)
+				idx, err := svc.GetIndex(cmd.Context())
+				if err != nil {
+					return err
+				}
+				return renderRemoteIndex(svc, idx)
 			}
 
 			baseDir, err := resolveBaseDir(global)
@@ -59,15 +63,15 @@ func newListCmd(rootOpts *rootOptions) *cobra.Command {
 			fmt.Printf("Installed skills (%d) [%s]:\n", len(names), lockPath)
 			for _, name := range names {
 				e := lf.Skills[name]
-				fmt.Printf("  • %-26s %-16s (%s) | %s/%s | agents: %s\n",
-					e.Name, e.Version, shortHash(e.TreeHash), e.Provider, e.Bucket, strings.Join(e.Agents, ","))
+				fmt.Printf("  • %-28s (%s) | %s/%s | agents: %s\n",
+					e.Name, shortHash(e.TreeHash), e.Provider, e.Bucket, strings.Join(e.Agents, ","))
 			}
 			return nil
 		},
 	}
 
 	cmd.Flags().BoolVarP(&global, "global", "g", false, "List globally installed skills")
-	cmd.Flags().BoolVarP(&remote, "remote", "r", false, "List skills stored in remote R2/OSS bucket")
+	cmd.Flags().BoolVarP(&remote, "remote", "r", false, "List skills from remote index.yaml")
 	return cmd
 }
 
@@ -101,6 +105,31 @@ func newRemoveCmd(_ *rootOptions) *cobra.Command {
 
 	cmd.Flags().BoolVarP(&global, "global", "g", false, "Remove from global user scope")
 	return cmd
+}
+
+func newReindexCmd(rootOpts *rootOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "reindex",
+		Short: "Rebuild remote index.yaml by scanning packages/*.tgz in R2/OSS",
+		Example: `  # Scan packages/*.tgz on default profile and regenerate index.yaml
+  skillctl reindex
+
+  # Rebuild index.yaml on Alibaba Cloud OSS profile
+  skillctl reindex -p oss`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			svc, _, err := rootOpts.initSyncService(cmd.Context())
+			if err != nil {
+				return err
+			}
+			idx, err := svc.Reindex(cmd.Context())
+			if err != nil {
+				return err
+			}
+			fmt.Printf("✓ Rebuilt %s/%s/%s/index.yaml (%d skill(s) indexed)\n",
+				svc.Store.Name(), svc.BucketName, svc.Prefix, len(idx.Skills))
+			return renderRemoteIndex(svc, idx)
+		},
+	}
 }
 
 func newAgentsCmd() *cobra.Command {

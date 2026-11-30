@@ -13,7 +13,6 @@ func newUploadCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
 		skillFilters []string
 		uploadAll    bool
-		tag          string
 		force        bool
 		dryRun       bool
 	)
@@ -21,15 +20,15 @@ func newUploadCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "upload [path]",
 		Aliases: []string{"push", "publish"},
-		Short:   "Package and upload local skill(s) to R2 or Alibaba Cloud OSS",
+		Short:   "Package skill(s) as .tgz and sync global index.yaml to R2 or Alibaba Cloud OSS",
 		Example: `  # Upload a single skill folder
   skillctl upload ./skills/bark-notify
 
   # Upload all skills discovered under a repository root
   skillctl upload . --all
 
-  # Upload specific skills with an explicit version tag using the OSS profile
-  skillctl upload . --skill x-to-md --tag v1.1.0 -p oss`,
+  # Upload specific skill(s) using the OSS profile
+  skillctl upload . --skill x-to-md -p oss`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			targetPath := "."
@@ -49,15 +48,8 @@ func newUploadCmd(rootOpts *rootOptions) *cobra.Command {
 
 			if dryRun {
 				for _, sk := range discovered {
-					ver := tag
-					if ver == "" {
-						ver = sk.Version
-					}
-					if ver == "" {
-						ver = "rev-" + sk.TreeHash[:12]
-					}
-					fmt.Printf("[DRY-RUN] %s (%s) | files=%d | raw=%dB | hash=%s\n",
-						sk.Name, ver, sk.FileCount, sk.TotalBytes, sk.TreeHash[:12])
+					fmt.Printf("[DRY-RUN] %-28s | files=%d | raw=%dB | treeHash=%s\n",
+						sk.Name, sk.FileCount, sk.TotalBytes, sk.TreeHash[:12])
 				}
 				return nil
 			}
@@ -67,35 +59,35 @@ func newUploadCmd(rootOpts *rootOptions) *cobra.Command {
 				return err
 			}
 
+			results, err := svc.UploadBatch(cmd.Context(), discovered, syncer.UploadOptions{
+				Force:  force,
+				DryRun: false,
+			})
+			if err != nil {
+				return err
+			}
+
 			uploadedCount := 0
 			skippedCount := 0
-			for _, sk := range discovered {
-				res, err := svc.Upload(cmd.Context(), sk, syncer.UploadOptions{
-					Tag:    tag,
-					Force:  force,
-					DryRun: false,
-				})
-				if err != nil {
-					return err
-				}
+			for _, res := range results {
 				if res.Skipped {
 					skippedCount++
-					fmt.Printf("= %s@%s up-to-date (hash %s, skipped)\n", res.Name, res.Version, res.TreeHash[:12])
+					fmt.Printf("= %-28s up-to-date (treeHash %s, skipped)\n", res.Name, res.TreeHash[:12])
 				} else {
 					uploadedCount++
-					fmt.Printf("✓ uploaded %s@%s -> %s/%s (%d bytes, hash %s)\n",
-						res.Name, res.Version, svc.Store.Name(), res.BlobKey, res.ArchiveBytes, res.TreeHash[:12])
+					fmt.Printf("✓ uploaded %-20s -> %s/%s (%d bytes, treeHash %s)\n",
+						res.Name, svc.Store.Name(), res.ObjectKey, res.ArchiveBytes, res.TreeHash[:12])
 				}
 			}
-			fmt.Printf("\nDone: %d uploaded, %d skipped (total %d).\n", uploadedCount, skippedCount, len(discovered))
+			fmt.Printf("\nDone: %d uploaded, %d skipped (total %d, index: %s/index.yaml).\n",
+				uploadedCount, skippedCount, len(results), svc.Prefix)
 			return nil
 		},
 	}
 
 	cmd.Flags().StringSliceVarP(&skillFilters, "skill", "s", nil, "Upload only specific skill name(s) when path contains multiple skills")
 	cmd.Flags().BoolVar(&uploadAll, "all", false, "Upload all discovered skills under path")
-	cmd.Flags().StringVarP(&tag, "tag", "t", "", "Explicit version tag (defaults to SKILL.md frontmatter version or content hash)")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force re-upload even if remote TreeHash is identical")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force re-upload .tgz and refresh index.yaml even if treeHash matches")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Inspect and compute hashes without uploading to remote storage")
 	return cmd
 }

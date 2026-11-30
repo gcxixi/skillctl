@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Entry records a single installed skill managed by skillctl.
 type Entry struct {
 	Name        string    `json:"name"`
-	Version     string    `json:"version"`
 	TreeHash    string    `json:"treeHash"`
-	BlobKey     string    `json:"blobKey"`
+	Digest      string    `json:"digest"`     // "sha256:<hex>" of <name>.tgz
+	PackageURL  string    `json:"packageUrl"` // e.g. "packages/bark-notify.tgz"
 	Profile     string    `json:"profile,omitempty"`
 	Provider    string    `json:"provider"`
 	Bucket      string    `json:"bucket"`
@@ -55,9 +55,7 @@ func Load(path string) (*File, error) {
 	if err := json.Unmarshal(data, &lf); err != nil {
 		return nil, err
 	}
-	if lf.Version == 0 {
-		lf.Version = SchemaVersion
-	}
+	lf.Version = SchemaVersion
 	if lf.Skills == nil {
 		lf.Skills = make(map[string]Entry)
 	}
@@ -66,9 +64,7 @@ func Load(path string) (*File, error) {
 
 // Save writes the lockfile atomically with indented formatting.
 func Save(path string, lf *File) error {
-	if lf.Version == 0 {
-		lf.Version = SchemaVersion
-	}
+	lf.Version = SchemaVersion
 	if lf.Skills == nil {
 		lf.Skills = make(map[string]Entry)
 	}

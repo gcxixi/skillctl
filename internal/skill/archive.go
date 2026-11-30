@@ -2,6 +2,7 @@ package skill
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +17,16 @@ import (
 )
 
 const maxExtractFileBytes = 128 * 1024 * 1024 // 128 MiB per file safety ceiling
+
+// ArchiveMetadata summarizes metadata extracted directly from a `.tgz` archive stream.
+type ArchiveMetadata struct {
+	Name        string
+	Description string
+	TreeHash    string
+	Digest      string // "sha256:<hex>"
+	Size        int64
+	FileCount   int
+}
 
 // ComputeTreeHash calculates a deterministic SHA-256 over relative paths, executable bit, and file contents.
 func ComputeTreeHash(skillDir string) (hashHex string, fileCount int, totalBytes int64, err error) {
@@ -42,9 +53,9 @@ func ComputeTreeHash(skillDir string) (hashHex string, fileCount int, totalBytes
 	return hex.EncodeToString(rootHasher.Sum(nil)), fileCount, totalBytes, nil
 }
 
-// PackDeterministicTarGz writes a reproducible .tar.gz archive of skillDir into w,
-// returning the archive's SHA-256 hex digest and compressed byte size.
-func PackDeterministicTarGz(skillDir string, w io.Writer) (archiveSHA256 string, compressedSize int64, err error) {
+// PackDeterministicTarGz writes a reproducible .tgz archive of skillDir into w,
+// returning `sha256:<hex>` digest and compressed byte size.
+func PackDeterministicTarGz(skillDir string, w io.Writer) (digest string, compressedSize int64, err error) {
 	relPaths, err := WalkSkillFiles(skillDir)
 	if err != nil {
 		return "", 0, err
@@ -109,12 +120,12 @@ func PackDeterministicTarGz(skillDir string, w io.Writer) (archiveSHA256 string,
 		return "", 0, err
 	}
 
-	return hex.EncodeToString(hasher.Sum(nil)), cw.n, nil
+	return "sha256:" + hex.EncodeToString(hasher.Sum(nil)), cw.n, nil
 }
 
-// ExtractTarGzAtomic safely extracts a .tar.gz stream into destDir using atomic staging & rollback,
-// verifying expectedTreeHash before replacing any existing installation.
-func ExtractTarGzAtomic(r io.Reader, destDir string, expectedTreeHash string) error {
+// ExtractTarGzAtomic safely extracts a .tgz stream into destDir using atomic staging & rollback,
+// verifying both optional archive `expectedDigest` ("sha256:...") and `expectedTreeHash`.
+func ExtractTarGzAtomic(r io.Reader, destDir string, expectedDigest string, expectedTreeHash string) error {
 	parentDir := filepath.Dir(destDir)
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir parent %q: %w", parentDir, err)
@@ -131,8 +142,20 @@ func ExtractTarGzAtomic(r io.Reader, destDir string, expectedTreeHash string) er
 		}
 	}()
 
-	if err := extractIntoDir(r, stageDir); err != nil {
+	archiveHasher := sha256.New()
+	tee := io.TeeReader(r, archiveHasher)
+
+	if err := extractIntoDir(tee, stageDir); err != nil {
 		return err
+	}
+	// Drain any trailing gzip footer bytes so archiveHasher sees the entire stream.
+	_, _ = io.Copy(io.Discard, tee)
+
+	if expectedDigest != "" {
+		gotDigest := "sha256:" + hex.EncodeToString(archiveHasher.Sum(nil))
+		if !strings.EqualFold(gotDigest, normalizeDigest(expectedDigest)) {
+			return fmt.Errorf("archive digest mismatch: expected %s, got %s", normalizeDigest(expectedDigest), gotDigest)
+		}
 	}
 
 	if !fileExists(filepath.Join(stageDir, "SKILL.md")) {
@@ -154,6 +177,60 @@ func ExtractTarGzAtomic(r io.Reader, destDir string, expectedTreeHash string) er
 	}
 
 	return atomicReplaceDir(stageDir, destDir, &cleanupStage)
+}
+
+// InspectArchive reads a `.tgz` stream, extracts it to a temporary directory to compute
+// its exact `TreeHash`, `Digest`, and `SKILL.md` frontmatter (used by `skillctl reindex`).
+func InspectArchive(r io.Reader, fallbackName string) (*ArchiveMetadata, error) {
+	tmpRoot, err := os.MkdirTemp("", "skillctl-reindex-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	var raw bytes.Buffer
+	if _, err := io.Copy(&raw, r); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw.Bytes())
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+
+	stageDir := filepath.Join(tmpRoot, "pkg")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := extractIntoDir(bytes.NewReader(raw.Bytes()), stageDir); err != nil {
+		return nil, err
+	}
+
+	skillMDPath := filepath.Join(stageDir, "SKILL.md")
+	if !fileExists(skillMDPath) {
+		return nil, errors.New("archive missing root SKILL.md")
+	}
+	fm, err := ParseSkillMD(skillMDPath)
+	if err != nil {
+		return nil, err
+	}
+	name := fm.Name
+	if name == "" {
+		name = fallbackName
+	}
+	if err := ValidateName(name); err != nil {
+		return nil, err
+	}
+	treeHash, count, _, err := ComputeTreeHash(stageDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ArchiveMetadata{
+		Name:        name,
+		Description: fm.Description,
+		TreeHash:    treeHash,
+		Digest:      digest,
+		Size:        int64(raw.Len()),
+		FileCount:   count,
+	}, nil
 }
 
 // CopyDirAtomic copies srcDir to destDir atomically, preserving regular files and executable bits.
@@ -197,8 +274,18 @@ func CopyDirAtomic(srcDir, destDir string) error {
 	return atomicReplaceDir(stageDir, destDir, &cleanupStage)
 }
 
+func normalizeDigest(d string) string {
+	t := strings.TrimSpace(d)
+	if t == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(t), "sha256:") {
+		return "sha256:" + t[7:]
+	}
+	return "sha256:" + t
+}
+
 func atomicReplaceDir(stageDir, destDir string, cleanupStage *bool) error {
-	// If destDir is currently a symlink, remove the symlink itself first instead of renaming over a link.
 	if lstat, err := os.Lstat(destDir); err == nil {
 		if lstat.Mode()&os.ModeSymlink != 0 {
 			if err := os.Remove(destDir); err != nil {
@@ -292,7 +379,6 @@ func extractIntoDir(r io.Reader, stageDir string) error {
 				return closeErr
 			}
 		default:
-			// Ignore unsupported entry types (symlinks, devices, fifos) for security.
 		}
 	}
 	return nil

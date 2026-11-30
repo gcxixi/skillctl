@@ -16,7 +16,7 @@ func newUpdateCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "update [skill...]",
 		Aliases: []string{"upgrade", "up"},
-		Short:   "Update installed skill(s) to the latest version in R2/OSS",
+		Short:   "Sync installed skill(s) against remote index.yaml",
 		Example: `  # Update all globally installed skills
   skillctl update -g
 
@@ -41,7 +41,7 @@ func newCheckCmd(rootOpts *rootOptions) *cobra.Command {
 	var global bool
 	cmd := &cobra.Command{
 		Use:   "check [skill...]",
-		Short: "Check if updates are available for installed skills",
+		Short: "Check if remote index.yaml has newer hashes for installed skills",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUpdateOrCheck(cmd, rootOpts, args, global, true)
 		},
@@ -78,17 +78,17 @@ func runUpdateOrCheck(cmd *cobra.Command, rootOpts *rootOptions, args []string, 
 	for _, st := range statuses {
 		switch {
 		case st.MissingRemote:
-			fmt.Printf("! %-26s missing in remote storage (local %s)\n", st.Name, shortHash(st.LocalHash))
+			fmt.Printf("! %-28s missing in remote index.yaml (local %s)\n", st.Name, shortHash(st.LocalHash))
 		case !st.NeedsUpdate:
-			fmt.Printf("= %-26s up-to-date (%s, %s)\n", st.Name, st.LocalVersion, shortHash(st.LocalHash))
+			fmt.Printf("= %-28s up-to-date (%s)\n", st.Name, shortHash(st.LocalHash))
 		case checkOnly:
 			outdated++
-			fmt.Printf("↑ %-26s update available: %s (%s) -> %s (%s)\n",
-				st.Name, st.LocalVersion, shortHash(st.LocalHash), st.RemoteVersion, shortHash(st.RemoteHash))
+			fmt.Printf("↑ %-28s update available: %s -> %s\n",
+				st.Name, shortHash(st.LocalHash), shortHash(st.RemoteHash))
 		case st.Updated:
 			updated++
-			fmt.Printf("✓ %-26s updated: %s (%s) -> %s (%s)\n",
-				st.Name, st.LocalVersion, shortHash(st.LocalHash), st.RemoteVersion, shortHash(st.RemoteHash))
+			fmt.Printf("✓ %-28s updated: %s -> %s\n",
+				st.Name, shortHash(st.LocalHash), shortHash(st.RemoteHash))
 		}
 	}
 

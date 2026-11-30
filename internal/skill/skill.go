@@ -20,14 +20,12 @@ var validSkillNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 type Frontmatter struct {
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`
-	Version     string `yaml:"version"`
 }
 
 // LocalSkill describes a skill directory discovered on the local filesystem.
 type LocalSkill struct {
 	Name        string
 	Description string
-	Version     string
 	Dir         string
 	TreeHash    string
 	FileCount   int
@@ -72,7 +70,6 @@ func ParseFrontmatterBytes(data []byte) (*Frontmatter, error) {
 	}
 	fm.Name = strings.TrimSpace(fm.Name)
 	fm.Description = strings.TrimSpace(fm.Description)
-	fm.Version = strings.TrimSpace(fm.Version)
 	return &fm, nil
 }
 
@@ -109,7 +106,6 @@ func InspectDir(dir string) (*LocalSkill, error) {
 	return &LocalSkill{
 		Name:        name,
 		Description: fm.Description,
-		Version:     fm.Version,
 		Dir:         absDir,
 		TreeHash:    treeHash,
 		FileCount:   count,
@@ -118,10 +114,6 @@ func InspectDir(dir string) (*LocalSkill, error) {
 }
 
 // Discover locates one or multiple skills starting at rootPath.
-// Supported layouts:
-// 1. Single skill folder: `<rootPath>/SKILL.md`
-// 2. Repository layout: `<rootPath>/skills/<name>/SKILL.md`
-// 3. Flat collection: `<rootPath>/<name>/SKILL.md`
 func Discover(rootPath string, filterNames []string) ([]*LocalSkill, error) {
 	absRoot, err := filepath.Abs(rootPath)
 	if err != nil {
@@ -139,7 +131,6 @@ func Discover(rootPath string, filterNames []string) ([]*LocalSkill, error) {
 	if fileExists(filepath.Join(absRoot, "SKILL.md")) {
 		candidates = append(candidates, absRoot)
 	} else {
-		// Check <rootPath>/skills/*
 		skillsSub := filepath.Join(absRoot, "skills")
 		if entries, err := os.ReadDir(skillsSub); err == nil {
 			for _, e := range entries {
@@ -149,7 +140,6 @@ func Discover(rootPath string, filterNames []string) ([]*LocalSkill, error) {
 				}
 			}
 		}
-		// Check <rootPath>/*
 		if entries, err := os.ReadDir(absRoot); err == nil {
 			for _, e := range entries {
 				if e.Name() == "skills" || shouldIgnoreName(e.Name()) {
@@ -245,7 +235,6 @@ func WalkSkillFiles(skillDir string) ([]string, error) {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			// Skip symlinks inside skill packages for portable cross-platform extraction safety.
 			return nil
 		}
 		if d.IsDir() {

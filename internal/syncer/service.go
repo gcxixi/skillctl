@@ -3,15 +3,17 @@ package syncer
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/gcxixi/skillctl/internal/agent"
 	"github.com/gcxixi/skillctl/internal/lockfile"
@@ -19,46 +21,28 @@ import (
 	"github.com/gcxixi/skillctl/internal/storage"
 )
 
-// ReleaseRecord stores metadata for a specific uploaded version of a skill.
-type ReleaseRecord struct {
-	Version       string    `json:"version"`
-	TreeHash      string    `json:"treeHash"`
-	ArchiveSHA256 string    `json:"archiveSha256"`
-	BlobKey       string    `json:"blobKey"`
-	Size          int64     `json:"size"`
-	FileCount     int       `json:"fileCount"`
-	UploadedAt    time.Time `json:"uploadedAt"`
+const IndexAPIVersion = "v1"
+
+// IndexEntry describes a single skill package in `<prefix>/index.yaml`.
+type IndexEntry struct {
+	Name        string    `yaml:"name"`
+	Description string    `yaml:"description,omitempty"`
+	TreeHash    string    `yaml:"treeHash"`
+	Digest      string    `yaml:"digest"` // "sha256:<hex>" of the .tgz package
+	Size        int64     `yaml:"size"`
+	FileCount   int       `yaml:"fileCount,omitempty"`
+	Updated     time.Time `yaml:"updated"`
+	URL         string    `yaml:"url"` // Relative to prefix, e.g. "packages/bark-notify.tgz"
 }
 
-// SkillManifest represents `<prefix>/packages/<name>/manifest.json`.
-type SkillManifest struct {
-	Name          string                   `json:"name"`
-	Description   string                   `json:"description,omitempty"`
-	LatestVersion string                   `json:"latestVersion"`
-	LatestHash    string                   `json:"latestHash"`
-	UpdatedAt     time.Time                `json:"updatedAt"`
-	Versions      map[string]ReleaseRecord `json:"versions"`
+// IndexFile represents the global ChartMuseum-style `<prefix>/index.yaml` catalog.
+type IndexFile struct {
+	APIVersion string                `yaml:"apiVersion"`
+	Generated  time.Time             `yaml:"generated"`
+	Skills     map[string]IndexEntry `yaml:"skills"`
 }
 
-// IndexItem summarizes a skill in the top-level `<prefix>/index.json`.
-type IndexItem struct {
-	Name          string    `json:"name"`
-	Description   string    `json:"description,omitempty"`
-	LatestVersion string    `json:"latestVersion"`
-	LatestHash    string    `json:"latestHash"`
-	BlobKey       string    `json:"blobKey"`
-	Size          int64     `json:"size"`
-	UpdatedAt     time.Time `json:"updatedAt"`
-}
-
-// RegistryIndex represents `<prefix>/index.json`.
-type RegistryIndex struct {
-	Version   int                  `json:"version"`
-	UpdatedAt time.Time            `json:"updatedAt"`
-	Skills    map[string]IndexItem `json:"skills"`
-}
-
-// Service coordinates remote object storage operations and local multi-agent installations.
+// Service coordinates remote `index.yaml` + `packages/<name>.tgz` storage and local multi-agent mounts.
 type Service struct {
 	Store       storage.Provider
 	Prefix      string
@@ -81,20 +65,23 @@ func NewService(store storage.Provider, prefix, profileName, bucketName string) 
 }
 
 func (s *Service) indexKey() string {
-	return storage.JoinKey(s.Prefix, "index.json")
+	return storage.JoinKey(s.Prefix, "index.yaml")
 }
 
-func (s *Service) manifestKey(skillName string) string {
-	return storage.JoinKey(s.Prefix, "packages", skillName, "manifest.json")
+func (s *Service) packageRelURL(skillName string) string {
+	return "packages/" + skillName + ".tgz"
 }
 
-func (s *Service) blobKey(skillName, treeHash string) string {
-	return storage.JoinKey(s.Prefix, "packages", skillName, "blobs", "sha256-"+treeHash+".tar.gz")
+func (s *Service) resolveObjectKey(relURL string) (string, error) {
+	cleaned := path.Clean(strings.TrimPrefix(relURL, "/"))
+	if cleaned == "." || strings.HasPrefix(cleaned, "..") {
+		return "", fmt.Errorf("unsafe package url in index.yaml: %q", relURL)
+	}
+	return storage.JoinKey(s.Prefix, cleaned), nil
 }
 
 // UploadOptions configures skill upload behavior.
 type UploadOptions struct {
-	Tag    string
 	Force  bool
 	DryRun bool
 }
@@ -102,199 +89,211 @@ type UploadOptions struct {
 // UploadResult reports the outcome of uploading one skill.
 type UploadResult struct {
 	Name         string
-	Version      string
 	TreeHash     string
-	BlobKey      string
+	Digest       string
+	ObjectKey    string
 	ArchiveBytes int64
 	FileCount    int
 	Skipped      bool
 	DryRun       bool
 }
 
-// Upload packages and uploads a LocalSkill to remote storage, updating manifest.json and index.json.
+// Upload packages and uploads a single LocalSkill.
 func (s *Service) Upload(ctx context.Context, sk *skill.LocalSkill, opts UploadOptions) (*UploadResult, error) {
-	version := strings.TrimSpace(opts.Tag)
-	if version == "" {
-		version = sk.Version
-	}
-	if version == "" {
-		version = "rev-" + sk.TreeHash[:12]
-	}
-
-	var buf bytes.Buffer
-	archiveSHA, compSize, err := skill.PackDeterministicTarGz(sk.Dir, &buf)
+	results, err := s.UploadBatch(ctx, []*skill.LocalSkill{sk}, opts)
 	if err != nil {
-		return nil, fmt.Errorf("pack skill %q: %w", sk.Name, err)
-	}
-	blobKey := s.blobKey(sk.Name, sk.TreeHash)
-
-	if opts.DryRun {
-		return &UploadResult{
-			Name:         sk.Name,
-			Version:      version,
-			TreeHash:     sk.TreeHash,
-			BlobKey:      blobKey,
-			ArchiveBytes: compSize,
-			FileCount:    sk.FileCount,
-			DryRun:       true,
-		}, nil
-	}
-
-	manifest, err := s.GetManifest(ctx, sk.Name)
-	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return nil, err
 	}
-	if manifest == nil {
-		manifest = &SkillManifest{
-			Name:     sk.Name,
-			Versions: make(map[string]ReleaseRecord),
-		}
+	return results[0], nil
+}
+
+// UploadBatch packages and uploads multiple skills, writing `<prefix>/index.yaml` once at the end
+// after all changed `.tgz` archives are safely persisted in object storage.
+func (s *Service) UploadBatch(ctx context.Context, skills []*skill.LocalSkill, opts UploadOptions) ([]*UploadResult, error) {
+	if len(skills) == 0 {
+		return nil, nil
 	}
 
-	// Idempotent skip if latest hash and version already match and blob exists
-	if !opts.Force && manifest.LatestHash == sk.TreeHash && (opts.Tag == "" || manifest.LatestVersion == version) {
-		if _, headErr := s.Store.Head(ctx, blobKey); headErr == nil {
-			return &UploadResult{
-				Name:         sk.Name,
-				Version:      manifest.LatestVersion,
-				TreeHash:     sk.TreeHash,
-				BlobKey:      blobKey,
-				ArchiveBytes: compSize,
-				FileCount:    sk.FileCount,
-				Skipped:      true,
-			}, nil
-		}
-	}
-
-	// Upload blob if not already present or if --force is requested
-	needBlobPut := opts.Force
-	if !needBlobPut {
-		if _, headErr := s.Store.Head(ctx, blobKey); errors.Is(headErr, storage.ErrNotFound) {
-			needBlobPut = true
-		} else if headErr != nil {
-			return nil, headErr
-		}
-	}
-	if needBlobPut {
-		if err := s.Store.Put(ctx, blobKey, bytes.NewReader(buf.Bytes()), compSize, "application/gzip"); err != nil {
+	var idx *IndexFile
+	var baseETag string
+	if !opts.DryRun {
+		var err error
+		idx, baseETag, err = s.loadOrInitIndex(ctx)
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	now := time.Now().UTC()
-	rec := ReleaseRecord{
-		Version:       version,
-		TreeHash:      sk.TreeHash,
-		ArchiveSHA256: archiveSHA,
-		BlobKey:       blobKey,
-		Size:          compSize,
-		FileCount:     sk.FileCount,
-		UploadedAt:    now,
-	}
-	if manifest.Versions == nil {
-		manifest.Versions = make(map[string]ReleaseRecord)
-	}
-	manifest.Name = sk.Name
-	manifest.Description = sk.Description
-	manifest.LatestVersion = version
-	manifest.LatestHash = sk.TreeHash
-	manifest.UpdatedAt = now
-	manifest.Versions[version] = rec
+	results := make([]*UploadResult, 0, len(skills))
+	changedEntries := make(map[string]IndexEntry)
 
-	if err := s.putJSON(ctx, s.manifestKey(sk.Name), manifest); err != nil {
-		return nil, err
-	}
+	for _, sk := range skills {
+		relURL := s.packageRelURL(sk.Name)
+		objKey := storage.JoinKey(s.Prefix, relURL)
 
-	if err := s.upsertIndexItem(ctx, IndexItem{
-		Name:          sk.Name,
-		Description:   sk.Description,
-		LatestVersion: version,
-		LatestHash:    sk.TreeHash,
-		BlobKey:       blobKey,
-		Size:          compSize,
-		UpdatedAt:     now,
-	}); err != nil {
-		return nil, err
-	}
-
-	return &UploadResult{
-		Name:         sk.Name,
-		Version:      version,
-		TreeHash:     sk.TreeHash,
-		BlobKey:      blobKey,
-		ArchiveBytes: compSize,
-		FileCount:    sk.FileCount,
-	}, nil
-}
-
-// GetIndex fetches `<prefix>/index.json`, automatically rebuilding from package manifests if missing.
-func (s *Service) GetIndex(ctx context.Context) (*RegistryIndex, error) {
-	var idx RegistryIndex
-	err := s.getJSON(ctx, s.indexKey(), &idx)
-	if err == nil {
-		if idx.Skills == nil {
-			idx.Skills = make(map[string]IndexItem)
+		var buf bytes.Buffer
+		digest, compSize, err := skill.PackDeterministicTarGz(sk.Dir, &buf)
+		if err != nil {
+			return nil, fmt.Errorf("pack skill %q: %w", sk.Name, err)
 		}
-		return &idx, nil
+
+		if opts.DryRun {
+			results = append(results, &UploadResult{
+				Name:         sk.Name,
+				TreeHash:     sk.TreeHash,
+				Digest:       digest,
+				ObjectKey:    objKey,
+				ArchiveBytes: compSize,
+				FileCount:    sk.FileCount,
+				DryRun:       true,
+			})
+			continue
+		}
+
+		prev, exists := idx.Skills[sk.Name]
+		if !opts.Force && exists && strings.EqualFold(prev.TreeHash, sk.TreeHash) {
+			if _, headErr := s.Store.Head(ctx, objKey); headErr == nil {
+				results = append(results, &UploadResult{
+					Name:         sk.Name,
+					TreeHash:     sk.TreeHash,
+					Digest:       prev.Digest,
+					ObjectKey:    objKey,
+					ArchiveBytes: prev.Size,
+					FileCount:    sk.FileCount,
+					Skipped:      true,
+				})
+				continue
+			}
+		}
+
+		// Upload `<prefix>/packages/<name>.tgz` first before mutating `index.yaml`
+		if err := s.Store.Put(ctx, objKey, bytes.NewReader(buf.Bytes()), compSize, "application/gzip"); err != nil {
+			return nil, err
+		}
+
+		now := time.Now().UTC()
+		entry := IndexEntry{
+			Name:        sk.Name,
+			Description: sk.Description,
+			TreeHash:    sk.TreeHash,
+			Digest:      digest,
+			Size:        compSize,
+			FileCount:   sk.FileCount,
+			Updated:     now,
+			URL:         relURL,
+		}
+		idx.Skills[sk.Name] = entry
+		changedEntries[sk.Name] = entry
+
+		results = append(results, &UploadResult{
+			Name:         sk.Name,
+			TreeHash:     sk.TreeHash,
+			Digest:       digest,
+			ObjectKey:    objKey,
+			ArchiveBytes: compSize,
+			FileCount:    sk.FileCount,
+		})
 	}
-	if !errors.Is(err, storage.ErrNotFound) {
+
+	if opts.DryRun || len(changedEntries) == 0 {
+		return results, nil
+	}
+
+	// Lightweight optimistic ETag merge check in case another client updated index.yaml concurrently
+	if baseETag != "" {
+		if headMeta, err := s.Store.Head(ctx, s.indexKey()); err == nil && headMeta.ETag != "" && headMeta.ETag != baseETag {
+			if latestIdx, _, reloadErr := s.loadOrInitIndex(ctx); reloadErr == nil {
+				for k, v := range changedEntries {
+					latestIdx.Skills[k] = v
+				}
+				idx = latestIdx
+			}
+		}
+	}
+
+	idx.APIVersion = IndexAPIVersion
+	idx.Generated = time.Now().UTC()
+	if err := s.putYAMLIndex(ctx, idx); err != nil {
 		return nil, err
 	}
 
-	// Fallback: discover any existing package manifests
-	return s.RebuildIndex(ctx)
+	return results, nil
 }
 
-// RebuildIndex scans `<prefix>/packages/*/manifest.json` and reconstructs index.json.
-func (s *Service) RebuildIndex(ctx context.Context) (*RegistryIndex, error) {
+// GetIndex retrieves `<prefix>/index.yaml`. If missing, attempts to auto-rebuild from existing `packages/*.tgz`.
+func (s *Service) GetIndex(ctx context.Context) (*IndexFile, error) {
+	idx, found, err := s.fetchIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return idx, nil
+	}
+	return s.scanPackagesWithoutSaving(ctx)
+}
+
+// Reindex scans all `<prefix>/packages/*.tgz` objects, inspects each archive, and writes a fresh `<prefix>/index.yaml`.
+func (s *Service) Reindex(ctx context.Context) (*IndexFile, error) {
+	idx, err := s.scanPackagesWithoutSaving(ctx)
+	if err != nil {
+		return nil, err
+	}
+	idx.Generated = time.Now().UTC()
+	if err := s.putYAMLIndex(ctx, idx); err != nil {
+		return nil, err
+	}
+	return idx, nil
+}
+
+func (s *Service) scanPackagesWithoutSaving(ctx context.Context) (*IndexFile, error) {
 	pkgPrefix := storage.JoinKey(s.Prefix, "packages") + "/"
 	objs, err := s.Store.List(ctx, pkgPrefix)
 	if err != nil {
 		return nil, err
 	}
-	idx := &RegistryIndex{
-		Version:   1,
-		UpdatedAt: time.Now().UTC(),
-		Skills:    make(map[string]IndexItem),
+	idx := &IndexFile{
+		APIVersion: IndexAPIVersion,
+		Generated:  time.Now().UTC(),
+		Skills:     make(map[string]IndexEntry),
 	}
 	for _, obj := range objs {
-		if !strings.HasSuffix(obj.Key, "/manifest.json") {
+		if !strings.HasSuffix(obj.Key, ".tgz") {
 			continue
 		}
-		var m SkillManifest
-		if err := s.getJSON(ctx, obj.Key, &m); err != nil {
+		baseFile := path.Base(obj.Key)
+		fallbackName := strings.TrimSuffix(baseFile, ".tgz")
+
+		rc, meta, err := s.Store.Get(ctx, obj.Key)
+		if err != nil {
 			continue
 		}
-		rec, ok := m.Versions[m.LatestVersion]
-		if !ok {
+		archMeta, inspectErr := skill.InspectArchive(rc, fallbackName)
+		_ = rc.Close()
+		if inspectErr != nil {
 			continue
 		}
-		idx.Skills[m.Name] = IndexItem{
-			Name:          m.Name,
-			Description:   m.Description,
-			LatestVersion: m.LatestVersion,
-			LatestHash:    m.LatestHash,
-			BlobKey:       rec.BlobKey,
-			Size:          rec.Size,
-			UpdatedAt:     m.UpdatedAt,
+
+		updatedAt := obj.LastModified.UTC()
+		if updatedAt.IsZero() && meta != nil && !meta.LastModified.IsZero() {
+			updatedAt = meta.LastModified.UTC()
+		}
+		if updatedAt.IsZero() {
+			updatedAt = time.Now().UTC()
+		}
+
+		relURL := strings.TrimPrefix(obj.Key, s.Prefix+"/")
+		idx.Skills[archMeta.Name] = IndexEntry{
+			Name:        archMeta.Name,
+			Description: archMeta.Description,
+			TreeHash:    archMeta.TreeHash,
+			Digest:      archMeta.Digest,
+			Size:        archMeta.Size,
+			FileCount:   archMeta.FileCount,
+			Updated:     updatedAt,
+			URL:         relURL,
 		}
 	}
 	return idx, nil
-}
-
-// GetManifest retrieves `<prefix>/packages/<name>/manifest.json`.
-func (s *Service) GetManifest(ctx context.Context, skillName string) (*SkillManifest, error) {
-	if err := skill.ValidateName(skillName); err != nil {
-		return nil, err
-	}
-	var m SkillManifest
-	if err := s.getJSON(ctx, s.manifestKey(skillName), &m); err != nil {
-		return nil, err
-	}
-	if m.Versions == nil {
-		m.Versions = make(map[string]ReleaseRecord)
-	}
-	return &m, nil
 }
 
 // InstallOptions controls local installation scope and agent mounting.
@@ -308,54 +307,51 @@ type InstallOptions struct {
 // InstallResult summarizes a completed skill installation.
 type InstallResult struct {
 	Name         string
-	Version      string
 	TreeHash     string
+	Digest       string
 	CanonicalDir string
 	MountedDirs  []string
 	InstallMode  string
 }
 
-// ParseSkillRef splits "my-skill@v1.0.0" into ("my-skill", "v1.0.0").
-func ParseSkillRef(ref string) (name string, version string) {
-	ref = strings.TrimSpace(ref)
-	if at := strings.LastIndex(ref, "@"); at > 0 {
-		return ref[:at], ref[at+1:]
+// Install downloads `<name>.tgz` via `index.yaml` and mounts it to Canonical + target Agents.
+func (s *Service) Install(ctx context.Context, skillName string, opts InstallOptions) (*InstallResult, error) {
+	idx, err := s.GetIndex(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return ref, ""
+	return s.InstallFromIndex(ctx, idx, skillName, opts)
 }
 
-// Install downloads a skill (latest or pinned @version) from storage and mounts it to Canonical + target Agents.
-func (s *Service) Install(ctx context.Context, skillRef string, opts InstallOptions) (*InstallResult, error) {
-	name, reqVersion := ParseSkillRef(skillRef)
+// InstallFromIndex installs a skill using an already-fetched IndexFile (avoids N index fetches during batch installs).
+func (s *Service) InstallFromIndex(ctx context.Context, idx *IndexFile, skillName string, opts InstallOptions) (*InstallResult, error) {
+	name := strings.TrimSpace(skillName)
 	if err := skill.ValidateName(name); err != nil {
 		return nil, err
 	}
 
-	manifest, err := s.GetManifest(ctx, name)
+	entry, ok := idx.Skills[name]
+	if !ok {
+		return nil, fmt.Errorf("skill %q not found in remote %s/%s index.yaml", name, s.Store.Name(), s.BucketName)
+	}
+
+	relURL := entry.URL
+	if relURL == "" {
+		relURL = s.packageRelURL(name)
+	}
+	objKey, err := s.resolveObjectKey(relURL)
 	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return nil, fmt.Errorf("skill %q not found in remote %s/%s", name, s.Store.Name(), s.BucketName)
-		}
 		return nil, err
 	}
 
-	targetVer := reqVersion
-	if targetVer == "" {
-		targetVer = manifest.LatestVersion
-	}
-	rec, ok := manifest.Versions[targetVer]
-	if !ok {
-		return nil, fmt.Errorf("version %q of skill %q not found (latest: %s)", targetVer, name, manifest.LatestVersion)
-	}
-
-	rc, _, err := s.Store.Get(ctx, rec.BlobKey)
+	rc, _, err := s.Store.Get(ctx, objKey)
 	if err != nil {
-		return nil, fmt.Errorf("download blob %q: %w", rec.BlobKey, err)
+		return nil, fmt.Errorf("download package %q: %w", objKey, err)
 	}
 	defer rc.Close()
 
 	canonicalDir := filepath.Join(agent.CanonicalSkillsDir(opts.BaseDir), name)
-	if err := skill.ExtractTarGzAtomic(rc, canonicalDir, rec.TreeHash); err != nil {
+	if err := skill.ExtractTarGzAtomic(rc, canonicalDir, entry.Digest, entry.TreeHash); err != nil {
 		return nil, fmt.Errorf("extract skill %q: %w", name, err)
 	}
 
@@ -377,9 +373,9 @@ func (s *Service) Install(ctx context.Context, skillRef string, opts InstallOpti
 	}
 	lf.Skills[name] = lockfile.Entry{
 		Name:        name,
-		Version:     rec.Version,
-		TreeHash:    rec.TreeHash,
-		BlobKey:     rec.BlobKey,
+		TreeHash:    entry.TreeHash,
+		Digest:      entry.Digest,
+		PackageURL:  relURL,
 		Profile:     s.ProfileName,
 		Provider:    s.Store.Name(),
 		Bucket:      s.BucketName,
@@ -394,27 +390,26 @@ func (s *Service) Install(ctx context.Context, skillRef string, opts InstallOpti
 
 	return &InstallResult{
 		Name:         name,
-		Version:      rec.Version,
-		TreeHash:     rec.TreeHash,
+		TreeHash:     entry.TreeHash,
+		Digest:       entry.Digest,
 		CanonicalDir: canonicalDir,
 		MountedDirs:  mounted,
 		InstallMode:  mode,
 	}, nil
 }
 
-// UpdateStatus describes the comparison between local lockfile and remote latest version.
+// UpdateStatus describes the comparison between local lockfile and remote `index.yaml`.
 type UpdateStatus struct {
 	Name          string
-	LocalVersion  string
-	RemoteVersion string
 	LocalHash     string
 	RemoteHash    string
+	RemoteUpdated time.Time
 	NeedsUpdate   bool
 	Updated       bool
 	MissingRemote bool
 }
 
-// Update checks installed skills against remote index.json and updates outdated ones unless checkOnly is true.
+// Update fetches remote `index.yaml` once, compares `TreeHash` against local lockfile, and updates changed skills.
 func (s *Service) Update(ctx context.Context, filterNames []string, global bool, baseDir string, checkOnly bool) ([]UpdateStatus, error) {
 	lockPath := lockfile.ResolvePath(global, baseDir)
 	lf, err := lockfile.Load(lockPath)
@@ -458,20 +453,18 @@ func (s *Service) Update(ctx context.Context, filterNames []string, global bool,
 		if !ok {
 			statuses = append(statuses, UpdateStatus{
 				Name:          name,
-				LocalVersion:  entry.Version,
 				LocalHash:     entry.TreeHash,
 				MissingRemote: true,
 			})
 			continue
 		}
 
-		needs := !strings.EqualFold(entry.TreeHash, remoteItem.LatestHash)
+		needs := !strings.EqualFold(entry.TreeHash, remoteItem.TreeHash)
 		st := UpdateStatus{
 			Name:          name,
-			LocalVersion:  entry.Version,
-			RemoteVersion: remoteItem.LatestVersion,
 			LocalHash:     entry.TreeHash,
-			RemoteHash:    remoteItem.LatestHash,
+			RemoteHash:    remoteItem.TreeHash,
+			RemoteUpdated: remoteItem.Updated,
 			NeedsUpdate:   needs,
 		}
 
@@ -480,7 +473,7 @@ func (s *Service) Update(ctx context.Context, filterNames []string, global bool,
 			if err != nil {
 				return nil, err
 			}
-			_, err = s.Install(ctx, name, InstallOptions{
+			_, err = s.InstallFromIndex(ctx, idx, name, InstallOptions{
 				Global:      global,
 				BaseDir:     baseDir,
 				Agents:      specs,
@@ -558,7 +551,6 @@ func mountToAgents(canonicalDir, skillName string, global bool, baseDir string, 
 		if err != nil {
 			return nil, nil, err
 		}
-		// Avoid self-linking when target resolves to canonical `.agents/skills/<name>`
 		if absTarget == absCanonical {
 			continue
 		}
@@ -575,7 +567,6 @@ func mountToAgents(canonicalDir, skillName string, global bool, baseDir string, 
 			continue
 		}
 
-		// Symlink mode (default)
 		linkTarget := absCanonical
 		if !global {
 			if rel, relErr := filepath.Rel(filepath.Dir(absTarget), absCanonical); relErr == nil {
@@ -583,7 +574,6 @@ func mountToAgents(canonicalDir, skillName string, global bool, baseDir string, 
 			}
 		}
 		if err := atomicSymlink(linkTarget, absTarget); err != nil {
-			// Fallback to copy on platforms/filesystems disallowing symlinks (e.g. unprivileged Windows)
 			if copyErr := skill.CopyDirAtomic(absCanonical, absTarget); copyErr != nil {
 				return nil, nil, fmt.Errorf("symlink %q failed (%v) and copy fallback failed: %w", absTarget, err, copyErr)
 			}
@@ -595,7 +585,6 @@ func mountToAgents(canonicalDir, skillName string, global bool, baseDir string, 
 }
 
 func atomicSymlink(target, linkPath string) error {
-	// If existing entry is a real directory, remove it before placing symlink.
 	if info, err := os.Lstat(linkPath); err == nil {
 		if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 			if err := os.RemoveAll(linkPath); err != nil {
@@ -622,38 +611,65 @@ func normalizeMode(mode string) string {
 	return "symlink"
 }
 
-func (s *Service) upsertIndexItem(ctx context.Context, item IndexItem) error {
-	idx, err := s.GetIndex(ctx)
+func (s *Service) loadOrInitIndex(ctx context.Context) (*IndexFile, string, error) {
+	rc, meta, err := s.Store.Get(ctx, s.indexKey())
 	if err != nil {
-		return err
-	}
-	if idx.Skills == nil {
-		idx.Skills = make(map[string]IndexItem)
-	}
-	idx.Version = 1
-	idx.UpdatedAt = time.Now().UTC()
-	idx.Skills[item.Name] = item
-	return s.putJSON(ctx, s.indexKey(), idx)
-}
-
-func (s *Service) putJSON(ctx context.Context, key string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return s.Store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/json")
-}
-
-func (s *Service) getJSON(ctx context.Context, key string, out any) error {
-	rc, _, err := s.Store.Get(ctx, key)
-	if err != nil {
-		return err
+		if errors.Is(err, storage.ErrNotFound) {
+			return &IndexFile{
+				APIVersion: IndexAPIVersion,
+				Generated:  time.Now().UTC(),
+				Skills:     make(map[string]IndexEntry),
+			}, "", nil
+		}
+		return nil, "", err
 	}
 	defer rc.Close()
+
 	data, err := io.ReadAll(rc)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	return json.Unmarshal(data, out)
+	var idx IndexFile
+	if err := yaml.Unmarshal(data, &idx); err != nil {
+		return nil, "", fmt.Errorf("parse remote index.yaml: %w", err)
+	}
+	if idx.APIVersion == "" {
+		idx.APIVersion = IndexAPIVersion
+	}
+	if idx.Skills == nil {
+		idx.Skills = make(map[string]IndexEntry)
+	}
+	var etag string
+	if meta != nil {
+		etag = meta.ETag
+	}
+	return &idx, etag, nil
+}
+
+func (s *Service) fetchIndex(ctx context.Context) (*IndexFile, bool, error) {
+	idx, etag, err := s.loadOrInitIndex(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if etag == "" && len(idx.Skills) == 0 {
+		if _, headErr := s.Store.Head(ctx, s.indexKey()); errors.Is(headErr, storage.ErrNotFound) {
+			return nil, false, nil
+		}
+	}
+	return idx, true, nil
+}
+
+func (s *Service) putYAMLIndex(ctx context.Context, idx *IndexFile) error {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(idx); err != nil {
+		_ = enc.Close()
+		return fmt.Errorf("encode index.yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close index.yaml encoder: %w", err)
+	}
+	raw := buf.Bytes()
+	return s.Store.Put(ctx, s.indexKey(), bytes.NewReader(raw), int64(len(raw)), "application/x-yaml")
 }

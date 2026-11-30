@@ -36,8 +36,8 @@ func NewRootCmd(info BuildInfo) *cobra.Command {
 		Use:   "skillctl",
 		Short: "Personal AI Agent Skills manager backed by Cloudflare R2 or Alibaba Cloud OSS",
 		Long: `skillctl manages, synchronizes, and installs personal AI coding agent skills
-across Cloudflare R2 and Alibaba Cloud OSS, storing credentials safely in macOS Keychain (security)
-and mounting skills seamlessly to Claude Code, Codex, Antigravity, Pi, DSH, Cursor, and more.`,
+via a ChartMuseum-style global index.yaml and <name>.tgz packages on Cloudflare R2 or Alibaba Cloud OSS,
+storing credentials safely in macOS Keychain (security) and mounting skills to Claude, Codex, Antigravity, Pi, DSH, and more.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -52,6 +52,7 @@ and mounting skills seamlessly to Claude Code, Codex, Antigravity, Pi, DSH, Curs
 		newCheckCmd(opts),
 		newListCmd(opts),
 		newRemoveCmd(opts),
+		newReindexCmd(opts),
 		newAgentsCmd(),
 		newAuthCmd(opts),
 		newConfigCmd(opts),

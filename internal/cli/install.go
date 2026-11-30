@@ -23,16 +23,16 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:     "install [skill[@version]...]",
+		Use:     "install [skill...]",
 		Aliases: []string{"add", "i"},
-		Short:   "Install skill(s) from R2/OSS into popular AI coding agents",
+		Short:   "Install skill(s) from remote index.yaml into popular AI coding agents",
 		Example: `  # Install globally for Claude, Codex, Antigravity, Pi, and DSH
   skillctl install bark-notify x-to-md -g -a claude,codex,antigravity,pi,dsh
 
   # Install all remote skills globally (Vercel skills style)
   skillctl add --all -g -y
 
-  # List available remote skills without installing
+  # List available remote skills from index.yaml without installing
   skillctl install --list`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, cfg, err := rootOpts.initSyncService(cmd.Context())
@@ -40,8 +40,13 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 				return err
 			}
 
+			idx, err := svc.GetIndex(cmd.Context())
+			if err != nil {
+				return err
+			}
+
 			if listOnly {
-				return printRemoteSkills(cmd, svc)
+				return renderRemoteIndex(svc, idx)
 			}
 
 			var targets []string
@@ -49,12 +54,8 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 			targets = append(targets, skillFlags...)
 
 			if installAll {
-				idx, err := svc.GetIndex(cmd.Context())
-				if err != nil {
-					return err
-				}
 				if len(idx.Skills) == 0 {
-					fmt.Println("No skills found in remote registry.")
+					fmt.Println("No skills found in remote index.yaml.")
 					return nil
 				}
 				targets = targets[:0]
@@ -85,15 +86,15 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 				mode = "copy"
 			}
 
-			_ = yes // Non-interactive clean execution supported out-of-the-box for scripts/CI
+			_ = yes
 
 			var agentNames []string
 			for _, sp := range targetAgents {
 				agentNames = append(agentNames, sp.ID)
 			}
 
-			for _, ref := range targets {
-				res, err := svc.Install(cmd.Context(), ref, syncer.InstallOptions{
+			for _, name := range targets {
+				res, err := svc.InstallFromIndex(cmd.Context(), idx, name, syncer.InstallOptions{
 					Global:      global,
 					BaseDir:     baseDir,
 					Agents:      targetAgents,
@@ -102,7 +103,7 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Printf("✓ installed %s@%s (%s)\n", res.Name, res.Version, res.TreeHash[:12])
+				fmt.Printf("✓ installed %s (treeHash %s)\n", res.Name, shortHash(res.TreeHash))
 				fmt.Printf("  canonical: %s\n", res.CanonicalDir)
 				if len(agentNames) > 0 {
 					fmt.Printf("  agents (%s): %s\n", res.InstallMode, strings.Join(agentNames, ", "))
@@ -115,20 +116,16 @@ func newInstallCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVarP(&global, "global", "g", false, "Install globally under user home instead of current project")
 	cmd.Flags().StringSliceVarP(&agents, "agent", "a", nil, "Target agent(s): claude, codex, antigravity, pi, dsh, cursor, gemini-cli, opencode, windsurf, all")
 	cmd.Flags().StringSliceVar(&skillFlags, "skill", nil, "Specify skill name(s) to install (compatible with `npx skills add --skill`)")
-	cmd.Flags().BoolVar(&installAll, "all", false, "Install all skills available in remote storage")
-	cmd.Flags().BoolVar(&listOnly, "list", false, "List available skills in remote storage without installing")
+	cmd.Flags().BoolVar(&installAll, "all", false, "Install all skills available in remote index.yaml")
+	cmd.Flags().BoolVar(&listOnly, "list", false, "List available skills in remote index.yaml without installing")
 	cmd.Flags().BoolVar(&copyMode, "copy", false, "Copy skill files into each agent directory instead of creating symlinks")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip confirmation prompts")
 	return cmd
 }
 
-func printRemoteSkills(cmd *cobra.Command, svc *syncer.Service) error {
-	idx, err := svc.GetIndex(cmd.Context())
-	if err != nil {
-		return err
-	}
+func renderRemoteIndex(svc *syncer.Service, idx *syncer.IndexFile) error {
 	if len(idx.Skills) == 0 {
-		fmt.Printf("No remote skills found in %s/%s (prefix: %s).\n", svc.Store.Name(), svc.BucketName, svc.Prefix)
+		fmt.Printf("No remote skills found in %s/%s (%s/index.yaml).\n", svc.Store.Name(), svc.BucketName, svc.Prefix)
 		return nil
 	}
 	names := make([]string, 0, len(idx.Skills))
@@ -137,17 +134,21 @@ func printRemoteSkills(cmd *cobra.Command, svc *syncer.Service) error {
 	}
 	sort.Strings(names)
 
-	fmt.Printf("Remote skills in %s/%s (%d):\n", svc.Store.Name(), svc.BucketName, len(names))
+	fmt.Printf("Remote skills in %s/%s/%s/index.yaml (%d):\n", svc.Store.Name(), svc.BucketName, svc.Prefix, len(names))
 	for _, name := range names {
 		item := idx.Skills[name]
 		desc := item.Description
-		if len(desc) > 72 {
-			desc = desc[:69] + "..."
+		if len(desc) > 68 {
+			desc = desc[:65] + "..."
+		}
+		ts := "-"
+		if !item.Updated.IsZero() {
+			ts = item.Updated.UTC().Format("2006-01-02 15:04Z")
 		}
 		if desc != "" {
-			fmt.Printf("  • %-28s %-16s (%s) - %s\n", item.Name, item.LatestVersion, item.LatestHash[:12], desc)
+			fmt.Printf("  • %-28s (%s, %s) - %s\n", item.Name, shortHash(item.TreeHash), ts, desc)
 		} else {
-			fmt.Printf("  • %-28s %-16s (%s)\n", item.Name, item.LatestVersion, item.LatestHash[:12])
+			fmt.Printf("  • %-28s (%s, %s)\n", item.Name, shortHash(item.TreeHash), ts)
 		}
 	}
 	return nil
