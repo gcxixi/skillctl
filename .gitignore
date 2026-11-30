@@ -1,0 +1,11 @@
+# Binaries and build output
+bin/
+dist/
+release-assets/
+skillctl
+*.exe
+
+# Local lockfiles & test artifacts
+*.coverprofile
+coverage.out
+.DS_Store
