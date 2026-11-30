@@ -1,8 +1,8 @@
 # Binaries and build output
-bin/
-dist/
-release-assets/
-skillctl
+/bin/
+/dist/
+/release-assets/
+/skillctl
 *.exe
 
 # Local lockfiles & test artifacts
