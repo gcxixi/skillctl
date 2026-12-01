@@ -207,7 +207,7 @@ func InspectArchive(r io.Reader, fallbackName string) (*ArchiveMetadata, error) 
 	if !fileExists(skillMDPath) {
 		return nil, errors.New("archive missing root SKILL.md")
 	}
-	fm, err := ParseSkillMD(skillMDPath)
+	fm, err := ParseSkillMDStrict(skillMDPath)
 	if err != nil {
 		return nil, err
 	}

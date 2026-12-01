@@ -1,7 +1,7 @@
 # skillctl
 
 **`skillctl`** 是一个使用 Go 编写的个人 AI Coding Agent Skills 云端同步与包管理器。  
-它采用类似 ChartMuseum 的 **全局可读 `index.yaml` 索引 + 固定 `<name>.tgz` 归档包** 模型，将个人维护的 `SKILL.md` 技能目录同步至 **Cloudflare R2** 或 **阿里云 OSS**，并参考 Vercel `npx skills` 的交互习惯（`upload` / `install` / `update`），一键挂载至 **Claude Code、Codex、Antigravity、Pi、DSH、Cursor、Gemini CLI、OpenCode** 等主流 AI 编程助手。
+它采用类似 ChartMuseum 的 **全局可读 `index.yaml` 索引 + 固定 `<name>.tgz` 归档包** 模型，将个人维护的 `SKILL.md` 技能目录同步至 **Cloudflare R2** 或 **阿里云 OSS**，支持搜索审计本机各 Agent 已安装的技能，并参考 Vercel `npx skills` 的交互习惯（`search` / `upload` / `install` / `update`），一键挂载至 **Claude Code、Codex、Antigravity、Pi、DSH、Cursor、Gemini CLI、OpenCode** 等主流 AI 编程助手。
 
 ---
 
@@ -11,16 +11,16 @@
   - **`r2` Provider**：基于 `aws-sdk-go-v2/service/s3` 对接 Cloudflare R2（自动处理 `auto` Region 与 `<account_id>.r2.cloudflarestorage.com` 端点）。
   - **`oss` Provider**：基于阿里云官方原生 `alibabacloud-oss-go-sdk-v2/oss` 对接阿里云 OSS（支持标准 Region、自定义域名 CNAME 与 `-internal` 内网端点）。
   - **`localfs` Provider**：本地文件系统存储后端，支持离线同步与零依赖端到端测试。
+- **本机全 Agent 技能搜索与严格上传完整性校验**：
+  - **`skillctl search`（别名 `scan` / `find`）**：一键扫描当前机器上 Claude、Codex、Antigravity、Pi、DSH 等所有 Agent 目录下的技能，识别符号链接真实路径，并醒目标记不符合规范的异常目录。
+  - **多源灵活上传**：支持直接上传**当前目录**、**任意绝对/相对路径**、**指定本地 Agent 下的指定 Skill**（如 `skillctl upload -a antigravity -s bark-notify`），以及多技能仓库批量上传。
+  - **强制完整性门禁**：上传前严格校验根目录精确大小写的 `SKILL.md`、合法的 YAML Frontmatter（必填 `name` 与 `description`）以及内部无损坏死软链，确保上传到远端的 `.tgz` 下载到任何平台均可直接使用。
 - **ChartMuseum 风格全局 `index.yaml` + 零膨胀 `.tgz` 分发**：
   - 远端仅维护单一可读的 `index.yaml` 与每个技能最新的一份 `packages/<name>.tgz`，Bucket 零历史垃圾包堆积。
   - 通过确定性目录哈希（`treeHash`）+ 压缩包摘要（`digest: sha256:...`）驱动同步：内容未变自动跳过上传，下载解压双重完整性校验，完整保留 `scripts/` 下的 `0755` 可执行权限。
   - 内置 `skillctl reindex`（对标 `helm repo index`）：可随时扫描远端 `packages/*.tgz` 自动重建修复 `index.yaml`。
 - **macOS `security` 钥匙串零明文托管**：
   - 原生调用 `/usr/bin/security`（macOS Keychain Generic Password）安全存取 R2 / OSS 的 `AccessKeyID` 与 `SecretAccessKey`，配置文件 `config.toml` **零明文密钥落盘**。
-  - 同时支持 `skillctl auth set` 交互式隐藏输入，以及 `security://<service>/<account>` 自定义钥匙串条目引用。
-- **多 Agent 软链挂载与独立锁文件**：
-  - 单一事实源落盘于 `.agents/skills/<name>`（全局为 `~/.agents/skills/<name>`），按需通过符号链接（`symlink`）或独立副本（`--copy`）挂载到各 Agent 专属目录。
-  - 使用独立锁文件 `~/.agents/.skillctl-lock.json`（全局）与 `skillctl-lock.json`（项目），与社区 `npx skills` 的 `.skill-lock.json` 互不干扰。
 
 ---
 
@@ -29,6 +29,7 @@
 ```mermaid
 flowchart LR
     subgraph CLI["CLI 命令层"]
+        SC["search / scan"]
         UP["upload / push"]
         IN["install / add"]
         UD["update / check"]
@@ -36,7 +37,8 @@ flowchart LR
         AU["auth (macOS security)"]
     end
 
-    subgraph CORE["同步与安装引擎"]
+    subgraph CORE["校验、同步与安装引擎"]
+        VAL["Strict Skill Validator (SKILL.md & Tree)"]
         PKG["Deterministic .tgz + TreeHash"]
         IDX["Global Catalog (index.yaml)"]
         MNT["Multi-Agent Mounter (Symlink / Copy)"]
@@ -66,20 +68,18 @@ skills/                                   # prefix (默认 "skills")
     └── x-to-md.tgz
 ```
 
-`index.yaml` 格式：
-
 ```yaml
 apiVersion: v1
-generated: 2026-12-01T00:30:00Z
+generated: 2026-12-01T10:30:00Z
 skills:
   bark-notify:
     name: bark-notify
     description: Send and troubleshoot notifications through a self-hosted Bark server...
     treeHash: 75f23d67692a68430c5716f73d6c883d60161869ab53631edd87abc538b7b929
-    digest: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    digest: sha256:f70f2eeca458d088e2515bb1e57bf38acb480bad364c78ee80869599e87b65b9
     size: 2103
     fileCount: 2
-    updated: 2026-12-01T00:30:00Z
+    updated: 2026-12-01T10:30:00Z
     url: packages/bark-notify.tgz
 ```
 
@@ -141,71 +141,67 @@ provider = "oss"
 region = "cn-hangzhou"
 bucket = "my-skills"
 prefix = "skills"
-# 可选自定义端点或内网端点：
-# endpoint = "oss-cn-hangzhou-internal.aliyuncs.com"
 ```
 
 ### 第 2 步：将 Token 安全存入 macOS `security` (Keychain)
 
-#### 方法 A：使用 `skillctl auth set` 交互式录入（推荐，终端不回显、不留历史记录）
-
 ```bash
-# 录入 R2 凭证（底层调用 /usr/bin/security add-generic-password -U -s skillctl ...）
+# 交互式录入（终端不回显、不留 shell 历史）
 skillctl auth set r2
-
-# 录入阿里云 OSS 凭证
 skillctl auth set oss
-
-# 检查凭证读取状态（自动脱敏展示，绝不输出明文）
 skillctl auth status
-```
 
-#### 方法 B：直接使用系统原生 `security` 命令录入或引用已有条目
-
-你也可以直接在终端通过 macOS `security` 命令手动写入：
-
-```bash
+# 或使用系统原生 security 命令手动写入：
 security add-generic-password -U -s "skillctl" -a "r2/access_key_id" -w "YOUR_R2_ACCESS_KEY_ID"
 security add-generic-password -U -s "skillctl" -a "r2/secret_access_key" -w "YOUR_R2_SECRET_ACCESS_KEY"
-
-security add-generic-password -U -s "skillctl" -a "oss/access_key_id" -w "YOUR_OSS_ACCESS_KEY_ID"
-security add-generic-password -U -s "skillctl" -a "oss/secret_access_key" -w "YOUR_OSS_ACCESS_KEY_SECRET"
 ```
 
-如果你在钥匙串中已有其他命名的条目（例如 `-s my-cloud -a r2-ak`），可在 `config.toml` 中通过 `security://` URI 直接引用：
-
-```toml
-[profiles.r2]
-provider = "r2"
-account_id = "your_cloudflare_account_id"
-bucket = "my-skills"
-access_key_id = "security://my-cloud/r2-ak"
-secret_access_key = "security://my-cloud/r2-sk"
-```
+> 若钥匙串中已有自定义命名的条目，可在 `config.toml` 中使用 `access_key_id = "security://<service>/<account>"` 直接引用。
 
 ---
 
 ## 命令使用指南
 
-### 1. 上传本地技能 (`upload` / `push`)
+### 1. 搜索本机各 Agent 下的技能 (`search` / `scan` / `find`)
 
-支持上传单个包含 `SKILL.md` 的技能目录，或自动扫描仓库根目录（`./skills/*/SKILL.md` 或 `./*/SKILL.md`）批量上传并一次性刷新 `index.yaml`：
+扫描本机全局（`$HOME`）与当前项目下各个 AI Agent 目录已安装的技能，并自动审计目录结构合法性：
 
 ```bash
-# 上传单个 skill 目录（若与远端 index.yaml 中 treeHash 相同则自动跳过）
-skillctl upload ./skills/bark-notify
+# 扫描当前机器上所有 Agent 下的全部技能（自动标注软链指向与异常无效目录）
+skillctl search
 
-# 扫描并上传当前仓库下的全部 skills
-skillctl upload . --all
+# 按关键字搜索技能名称或描述
+skillctl search android
 
-# 仅上传指定 skill，并指定使用阿里云 OSS profile
-skillctl upload . --skill x-to-md -p oss
-
-# 预演打包与哈希计算（不执行网络上传）
-skillctl upload . --all --dry-run
+# 仅查看指定 Agent 下的技能（加 --valid-only 隐藏非标准目录）
+skillctl search -a antigravity,claude,pi,codex,dsh --valid-only
 ```
 
-### 2. 安装技能 (`install` / `add` / `i`)
+### 2. 上传技能 (`upload` / `push`) 与完整性校验
+
+所有上传操作均强制执行**完整性门禁**：目标目录根下必须存在精确大写的 `SKILL.md`、包含非空 `name` 与 `description` 的合法 YAML Frontmatter，且内部无损坏符号链接。
+
+```bash
+# 场景 A：直接上传当前目录（严格校验 ./SKILL.md 完整性）
+cd /path/to/my-skill
+skillctl upload
+
+# 场景 B：指定任意绝对路径（或相对/~路径）上传单个技能
+skillctl upload /Users/sundust/.gemini/config/skills/android-compose-dev
+
+# 场景 C：直接上传本机指定 Agent 下的指定技能（支持软链自动解引用打包）
+skillctl upload -a antigravity -s android-compose-dev,macos-swiftui-dev
+skillctl upload -a claude rex
+
+# 场景 D：上传指定 Agent 下或技能集合仓库下的全部合规技能
+skillctl upload -a antigravity --all
+skillctl upload /Users/sundust/workspace/skills --all
+
+# 预演完整性校验与哈希计算（不执行网络上传）
+skillctl upload -a antigravity --all --dry-run
+```
+
+### 3. 安装技能 (`install` / `add` / `i`)
 
 语法对齐 Vercel `npx skills add`：
 
@@ -216,51 +212,36 @@ skillctl install --list
 # 全局安装指定技能到 Claude、Codex、Antigravity、Pi、DSH
 skillctl install bark-notify x-to-md -g -a claude,codex,antigravity,pi,dsh
 
-# 全局一键安装远端全部技能（使用 config.toml 中的 default_agents 或自动探测本机已装 Agent）
+# 全局一键安装远端全部技能
 skillctl add --all -g -y
 
 # 使用物理复制代替符号链接
 skillctl install x-to-md -g -a antigravity --copy
 ```
 
-### 3. 检查与更新技能 (`update` / `check`)
+### 4. 检查与更新技能 (`update` / `check`)
 
 ```bash
-# 单次读取远端 index.yaml，检查全局已安装技能是否有哈希变更（不改动本地文件）
+# 单次读取远端 index.yaml，检查全局已安装技能是否有哈希变更
 skillctl check -g
-# 等价于：skillctl update -g --check
 
 # 更新全局所有有变更的技能
 skillctl update -g
-
-# 仅更新当前项目下的指定技能
-skillctl update bark-notify
 ```
 
-### 4. 列表、索引重建、卸载与 Agent 检测 (`list` / `reindex` / `remove` / `agents`)
+### 5. 列表、索引重建、卸载与 Agent 检测 (`list` / `reindex` / `remove` / `agents`)
 
 ```bash
-# 查看本地已安装技能（加 -g 查看全局）
-skillctl list -g
-
-# 查看远端 index.yaml 中的全部技能目录
-skillctl list --remote
-
-# 扫描远端 packages/*.tgz 自动重建修复 index.yaml
-skillctl reindex
-
-# 卸载本地技能并自动清理所有关联 Agent 目录的软链
-skillctl remove bark-notify -g
-
-# 查看所有内置支持的 AI Agent、别名、路径与本机探测状态
-skillctl agents
+skillctl list -g              # 查看本地全局已安装技能
+skillctl list --remote        # 查看远端 index.yaml 中的全部技能目录
+skillctl reindex              # 扫描远端 packages/*.tgz 自动重建修复 index.yaml
+skillctl remove bark-notify -g # 卸载本地技能并清理关联 Agent 软链
+skillctl agents               # 查看所有内置支持的 AI Agent、别名与探测状态
 ```
 
 ---
 
 ## 支持的 AI Coding Agents 矩阵
-
-`skillctl` 将技能主文件统一落盘至 `.agents/skills/<name>`（全局为 `~/.agents/skills/<name>`），并挂载至各 Agent 的标准发现目录：
 
 | Agent 标识 (`-a`) | 可用简写别名 | 全局技能目录 (`-g`) | 项目级技能目录 |
 | :--- | :--- | :--- | :--- |
@@ -280,13 +261,9 @@ skillctl agents
 | **`kimi`** | `kimi`, `kimi-code-cli` | `~/.kimi/skills` | `.kimi/skills` |
 | **`universal`** | `universal`, `agents` | `~/.agents/skills` | `.agents/skills` |
 
-> 传入 `-a all` 可一次性挂载到上述全部 Agent 目录。
-
 ---
 
 ## 环境变量参考（CI / 无头 Linux 服务器）
-
-在无图形钥匙串的 Linux 服务器或 CI 环境中，可直接通过环境变量驱动（优先级高于配置文件）：
 
 | 环境变量 | 说明 |
 | :--- | :--- |

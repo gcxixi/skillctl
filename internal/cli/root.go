@@ -50,6 +50,7 @@ storing credentials safely in macOS Keychain (security) and mounting skills to C
 		newInstallCmd(opts),
 		newUpdateCmd(opts),
 		newCheckCmd(opts),
+		newSearchCmd(),
 		newListCmd(opts),
 		newRemoveCmd(opts),
 		newReindexCmd(opts),
