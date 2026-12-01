@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -22,8 +23,8 @@ func newSearchCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "search [query]",
 		Aliases: []string{"scan", "find", "discover"},
-		Short:   "Search and audit skills across all AI coding agents on this machine",
-		Example: `  # Scan all global & current-project agent skill directories on this machine
+		Short:   "Search and list skills across local AI coding agents as grouped tables",
+		Example: `  # List all skills grouped into separate tables per Agent source
   skillctl search
 
   # Filter by keyword across skill names and descriptions
@@ -32,7 +33,7 @@ func newSearchCmd() *cobra.Command {
   # Inspect skills installed under specific agents only
   skillctl search -a antigravity,claude,pi,codex,dsh`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			query := ""
 			if len(args) > 0 {
 				query = args[0]
@@ -71,71 +72,122 @@ func newSearchCmd() *cobra.Command {
 				return err
 			}
 
+			out := cmd.OutOrStdout()
 			if len(items) == 0 {
 				if query != "" {
-					fmt.Printf("No local agent skills matching %q found.\n", query)
+					fmt.Fprintf(out, "No local agent skills matching %q found.\n", query)
 				} else {
-					fmt.Println("No skills found in any scanned local agent directories.")
+					fmt.Fprintln(out, "No skills found in any scanned local agent directories.")
 				}
 				return nil
 			}
 
 			type groupKey struct {
-				agentID string
-				scope   string
-				dir     string
+				agentID   string
+				agentName string
+				scope     string
+				dir       string
 			}
 			var order []groupKey
 			grouped := make(map[groupKey][]skill.AgentSkillEntry)
-			uniqueHashes := make(map[string]string)
-			validCount := 0
-			invalidCount := 0
+			uniqueSnapshots := make(map[string]bool)
+			totalValid := 0
+			totalInvalid := 0
 
 			for _, it := range items {
-				gk := groupKey{agentID: it.AgentID, scope: it.Scope, dir: it.AgentDir}
+				gk := groupKey{
+					agentID:   it.AgentID,
+					agentName: it.AgentName,
+					scope:     it.Scope,
+					dir:       it.AgentDir,
+				}
 				if _, exists := grouped[gk]; !exists {
 					order = append(order, gk)
 				}
 				grouped[gk] = append(grouped[gk], it)
 				if it.Valid && it.Skill != nil {
-					validCount++
-					uniqueHashes[it.Skill.Name+"\x00"+it.Skill.TreeHash] = it.Skill.Name
+					totalValid++
+					uniqueSnapshots[it.Skill.Name+"\x00"+it.Skill.TreeHash] = true
 				} else {
-					invalidCount++
+					totalInvalid++
 				}
 			}
 
-			for i, gk := range order {
-				if i > 0 {
-					fmt.Println()
-				}
-				fmt.Printf("[%s] (%s) %s\n", gk.agentID, gk.scope, gk.dir)
-				for _, entry := range grouped[gk] {
+			maxWidth := detectTableMaxWidth()
+			headers := []string{"SKILL", "STATUS", "HASH", "DESCRIPTION / DETAILS"}
+
+			type preparedTable struct {
+				gk       groupKey
+				gValid   int
+				gInvalid int
+				rows     [][]string
+			}
+			tables := make([]preparedTable, 0, len(order))
+			allTableRows := make([][][]string, 0, len(order))
+
+			for _, gk := range order {
+				groupItems := grouped[gk]
+				sort.Slice(groupItems, func(i, j int) bool {
+					return groupItems[i].EntryName < groupItems[j].EntryName
+				})
+
+				gValid := 0
+				gInvalid := 0
+				rows := make([][]string, 0, len(groupItems))
+				for _, entry := range groupItems {
 					if !entry.Valid {
-						fmt.Printf("  ✗ %-26s [INVALID] %s\n", entry.EntryName, conciseReason(entry.InvalidErr))
+						gInvalid++
+						rows = append(rows, []string{
+							entry.EntryName,
+							"INVALID",
+							"-",
+							compactInvalidReason(entry.InvalidErr),
+						})
 						continue
 					}
+					gValid++
 					sk := entry.Skill
-					linkNote := ""
-					if entry.IsSymlink && entry.RealPath != "" {
-						linkNote = " -> " + entry.RealPath
+					status := "valid"
+					detail := sk.Description
+					if entry.IsSymlink {
+						status = "symlink"
+						if entry.RealPath != "" {
+							detail = fmt.Sprintf("(-> %s) %s", shortenHome(entry.RealPath, home), sk.Description)
+						}
 					}
-					desc := sk.Description
-					if len(desc) > 64 {
-						desc = desc[:61] + "..."
-					}
-					fmt.Printf("  ✓ %-26s (%s)%s\n", sk.Name, shortHash(sk.TreeHash), linkNote)
-					if desc != "" {
-						fmt.Printf("      %s\n", desc)
-					}
+					rows = append(rows, []string{
+						sk.Name,
+						status,
+						shortHash(sk.TreeHash),
+						detail,
+					})
 				}
+				tables = append(tables, preparedTable{
+					gk:       gk,
+					gValid:   gValid,
+					gInvalid: gInvalid,
+					rows:     rows,
+				})
+				allTableRows = append(allTableRows, rows)
 			}
 
-			fmt.Printf("\nSummary: %d valid entry/entries (%d unique skill snapshot(s))", validCount, len(uniqueHashes))
-			if invalidCount > 0 {
-				fmt.Printf(", %d invalid directory/directories", invalidCount)
+			colWidths := computeTableWidths(headers, allTableRows, maxWidth)
+
+			for idx, tbl := range tables {
+				if idx > 0 {
+					fmt.Fprintln(out)
+				}
+				countBadge := fmt.Sprintf("%d valid", tbl.gValid)
+				if tbl.gInvalid > 0 {
+					countBadge = fmt.Sprintf("%d valid, %d invalid", tbl.gValid, tbl.gInvalid)
+				}
+				fmt.Fprintf(out, "● %s [%s] — %s (%s)\n",
+					tbl.gk.agentID, tbl.gk.scope, shortenHome(tbl.gk.dir, home), countBadge)
+				renderBoxTableWithWidths(out, headers, tbl.rows, colWidths)
 			}
-			fmt.Printf(" across %d agent directory/directories.\n", len(order))
+
+			fmt.Fprintf(out, "\nTotal: %d valid (%d unique), %d invalid across %d source(s).\n",
+				totalValid, len(uniqueSnapshots), totalInvalid, len(order))
 			return nil
 		},
 	}
@@ -152,4 +204,22 @@ func conciseReason(msg string) string {
 		return msg[idx+2:]
 	}
 	return msg
+}
+
+func compactInvalidReason(msg string) string {
+	switch {
+	case strings.Contains(msg, "not a single skill (missing root SKILL.md"):
+		if lp := strings.Index(msg, "(missing root SKILL.md"); lp >= 0 {
+			inner := strings.TrimSuffix(msg[lp+1:], ")")
+			if semi := strings.Index(inner, ";"); semi >= 0 {
+				inner = inner[:semi]
+			}
+			return inner
+		}
+		return "missing root SKILL.md (collection folder)"
+	case strings.Contains(msg, "missing required SKILL.md"):
+		return "missing required SKILL.md"
+	default:
+		return conciseReason(msg)
+	}
 }
