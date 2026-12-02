@@ -229,9 +229,13 @@ skillctl check -g
 skillctl update -g
 ```
 
-### 5. 列表、索引重建、卸载与 Agent 检测 (`list` / `reindex` / `remove` / `agents`)
+### 5. 自升级、列表、索引重建与卸载 (`upgrade` / `list` / `reindex` / `remove`)
 
 ```bash
+# 拉取 GitHub 最新 Release 并原地升级当前 skillctl 可执行文件（自动校验 checksums.txt）
+skillctl upgrade
+skillctl upgrade --check      # 仅检查是否有新版本
+
 skillctl list -g              # 查看本地全局已安装技能
 skillctl list --remote        # 查看远端 index.yaml 中的全部技能目录
 skillctl reindex              # 扫描远端 packages/*.tgz 自动重建修复 index.yaml

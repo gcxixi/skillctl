@@ -15,7 +15,7 @@ func newUpdateCmd(rootOpts *rootOptions) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "update [skill...]",
-		Aliases: []string{"upgrade", "up"},
+		Aliases: []string{"up"},
 		Short:   "Sync installed skill(s) against remote index.yaml",
 		Example: `  # Update all globally installed skills
   skillctl update -g

@@ -49,6 +49,7 @@ storing credentials safely in macOS Keychain (security) and mounting skills to C
 		newUploadCmd(opts),
 		newInstallCmd(opts),
 		newUpdateCmd(opts),
+		newUpgradeCmd(info),
 		newCheckCmd(opts),
 		newSearchCmd(),
 		newListCmd(opts),
