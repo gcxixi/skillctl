@@ -24,7 +24,7 @@ func newUploadCmd(rootOpts *rootOptions) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "upload [path | skill...]",
-		Aliases: []string{"push", "publish"},
+		Aliases: []string{"push", "publish", "bury"},
 		Short:   "Validate, package (.tgz), and upload skill(s) from path or a local Agent",
 		Example: `  # 1. Upload current directory (strictly validates ./SKILL.md exists & is valid)
   skillctl upload
